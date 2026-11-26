@@ -30,3 +30,15 @@ utility:
 
 # Time share each household spends on its OWN product in the "split" scenario.
 split_time_share: 0.5
+
+# ---- Over time ----
+years: 100
+seed: 42          # change to get a different (but repeatable) run of luck
+
+# Good and bad years. Each year every household's output of a product is
+# multiplied by a harvest factor drawn at random between (1 - x) and (1 + x).
+# 0.3 means harvests range from 70% to 130% of normal. 0 switches it off.
+# The two products get independent luck.
+harvest_variation:
+  a: 0.3
+  b: 0.3
