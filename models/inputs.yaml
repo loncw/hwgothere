@@ -51,9 +51,19 @@ seed: 42          # change to get a different (but repeatable) run of luck
 # 0.3 means harvests range from 70% to 130% of normal. 0 switches it off.
 # Each product gets independent luck.
 harvest_variation:
-  a: 0.3
+  a: 0.0          # fish: no luck any more, see fish_stock below
   b: 0.3
   c: 0.3
+
+# Fish are a living population. It starts at its natural limit, which is
+# limit_multiple x what fishers catch in year 1. Each year fishers catch the
+# same share of whatever is there (1 / limit_multiple = 20% with the normal
+# number of fishers; more fishers catch proportionally more), so a full-time
+# fisher catches 120 x (population / limit). The population regrows by up to
+# `growth` a year: fastest at half the limit, not at all at the limit.
+fish_stock:
+  growth: 0.15
+  limit_multiple: 5
 
 # ---- Scenarios 6 and 8: same skills for everyone, bonus for working full-time ----
 # part_time_rate: output per year of full working time when you split your time
@@ -98,3 +108,44 @@ gold:
   start: 100
   spend_share: 0.5
   household_luck: 0.1
+  # Scenarios 10-11: households always keep at least this share of what they
+  # have as gold (a reserve). Only savings above it can buy machines or be lent.
+  reserve_share: 0.25
+
+# ---- Scenarios 10 and 11: carpentry (chairs and machines), then loans ----
+# Built on the gold economy of scenario 9 (same gold, spending and luck rules),
+# but with four groups. Fishers, bakers and winemakers make what they make in
+# the groups above; carpenters make chairs and machines.
+capital_economy:
+  households: { fishers: 25, bakers: 25, winemakers: 25, carpenters: 25 }
+
+carpentry:
+  chairs_per_year: 12       # one carpenter, full time
+  chairs_per_machine: 4     # so a carpenter can make 3 machines a year instead
+
+# A chair lasts `life` years. The first chair a household has gives
+# `first_chair_utility` a year; each extra chair gives `each_extra` times the
+# one before (0.75 = 25% less). Households value a new chair over its whole life.
+chairs:
+  first_chair_utility: 3
+  each_extra: 0.75
+  life: 5
+
+# A machine raises the output of the household that owns it, for `life` years.
+# Sized so that at normal prices the first machine pays back its cost plus
+# `first_return` a year over its life; each extra machine returns
+# `drop_per_machine` less (10%, 9%, 8%, ...). Households buy machines while
+# the next one returns more than they could get elsewhere: 0% in scenario 10
+# (gold earns nothing), the loan interest rate in scenario 11.
+machines:
+  first_return: 0.10
+  drop_per_machine: 0.01
+  life: 5
+
+# Scenario 11: households with spare gold lend it at `interest` to households
+# that want to buy machines. Loans are repaid in equal parts over `years`,
+# plus interest on what's still owed. If a borrower can't pay, the rest of
+# that year's payment is lost (a default).
+loans:
+  interest: 0.05
+  years: 5
