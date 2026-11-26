@@ -1,35 +1,46 @@
-# Two-good trade model: inputs
+# Three-good trade model: inputs
 # Change numbers here, then run:  python models/trade_model.py
 
 products:
   a: Fish
   b: Bread
+  c: Wine
 
 # Each group is a set of identical households.
 # max_output = how much ONE household makes in a year if it spends ALL its
-# time on that product. Splitting time gives a straight-line mix of the two.
+# time on that product. Splitting time gives a straight-line mix.
 groups:
   fishers:
-    households: 50
-    specialises_in: a        # what they make in the "specialise" scenarios
-    max_output: { a: 120, b: 40 }
+    households: 33
+    specialises_in: a
+    max_output: { a: 120, b: 40, c: 40 }
   bakers:
-    households: 50
+    households: 33
     specialises_in: b
-    max_output: { a: 40, b: 120 }
+    max_output: { a: 40, b: 120, c: 40 }
+  winemakers:
+    households: 34
+    specialises_in: c
+    max_output: { a: 40, b: 40, c: 120 }
 
 # Utility of ONE household for a year's consumption:
-#   U = weight_a * a^rho + weight_b * b^rho
-# - weights: how much people value each product
-# - rho (between 0 and 1): diminishing returns. Lower rho means people want
-#   variety more. Close to 1 means the goods are nearly interchangeable.
+#   U = weight_a * a^rho + weight_b * b^rho + weight_c * c^rho
+# - weights: how much people value each product (wine is worth more)
+# - rho (between 0 and 1): diminishing returns. Lower rho = people want variety more.
 utility:
   weight_a: 0.5
   weight_b: 0.5
+  weight_c: 1.0
   rho: 0.5
 
-# Time share each household spends on its OWN product in the "split" scenario.
-split_time_share: 0.5
+# You can't live on wine. Each household must eat at least `minimum` units of
+# food (the products listed, in any mix) each year. A year below that is a
+# "hungry year" and counts as utility 0.
+subsistence:
+  food: [a, b]
+  minimum: 20
+
+# In the "split time" scenarios households spend equal time on every product.
 
 # ---- Over time ----
 years: 100
@@ -38,14 +49,17 @@ seed: 42          # change to get a different (but repeatable) run of luck
 # Good and bad years. Each year every household's output of a product is
 # multiplied by a harvest factor drawn at random between (1 - x) and (1 + x).
 # 0.3 means harvests range from 70% to 130% of normal. 0 switches it off.
-# The two products get independent luck.
+# Each product gets independent luck.
 harvest_variation:
   a: 0.3
   b: 0.3
+  c: 0.3
 
-# ---- Storage (scenario 4) ----
-# After trading, households can put goods aside for next year.
-# loss: share that spoils over the year. Stored goods must be used the next
-# year; they can't be stored a second time.
+# ---- Storage (scenarios 4 and 5) ----
+# loss: share that spoils each year in storage.
+# max_years: how long it keeps. 0 = can't be stored, 5 = must be used within
+#            5 years, null = keeps forever. Households eat the oldest first.
 storage:
-  loss: 0.05
+  a: { loss: 0.0, max_years: 0 }       # fish can't be stored
+  b: { loss: 0.05, max_years: 5 }      # bread keeps 5 years, 5% lost per year
+  c: { loss: 0.0, max_years: null }    # wine keeps forever, no loss
