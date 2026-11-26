@@ -42,3 +42,10 @@ seed: 42          # change to get a different (but repeatable) run of luck
 harvest_variation:
   a: 0.3
   b: 0.3
+
+# ---- Storage (scenario 4) ----
+# After trading, households can put goods aside for next year.
+# loss: share that spoils over the year. Stored goods must be used the next
+# year; they can't be stored a second time.
+storage:
+  loss: 0.05

@@ -1,12 +1,17 @@
-"""Two-good, two-group economy over many years: what is trade worth?
+"""Two-good, two-group economy over many years: what are trade and storage worth?
 
-Scenarios (each year, everything produced is consumed that year):
+Scenarios:
+  0. steady_trade         - specialise + trade, but every harvest is normal (no luck)
   1. specialise_no_trade - each household makes only its own product and eats only that
   2. split_no_trade       - each household splits its time between both products
   3. specialise_and_trade - each household makes only its own product, then
                             trades at the exchange rate that clears the market
+  4. trade_and_store      - as 3, but after trading a household can put some of
+                            its basket aside for next year. Storage loses
+                            `storage.loss` of its value and must be eaten (or
+                            traded) the following year: it can't be stored again.
 
-Harvests vary at random from year to year (see harvest_variation in inputs.yaml).
+Scenarios 1-4 face the same random harvests (see harvest_variation in inputs.yaml).
 
 Run:  python models/trade_model.py [path/to/inputs.yaml]
 """
@@ -26,10 +31,13 @@ HERE = Path(__file__).parent
 OUT = HERE / "outputs"
 
 SCENARIOS = {
+    "steady_trade": "0. Trade, steady harvests",
     "specialise_no_trade": "1. Specialise, no trade",
     "split_no_trade": "2. Split time, no trade",
     "specialise_and_trade": "3. Specialise + trade",
+    "trade_and_store": "4. Trade + store",
 }
+NORMAL = {"a": 1.0, "b": 1.0}
 
 
 # ---------------------------------------------------------------- economics
@@ -69,6 +77,32 @@ def exchange_rate(groups, endowments, u):
     return (lo * hi) ** 0.5
 
 
+def trade(groups, holdings, u):
+    rate = exchange_rate(groups, holdings, u)
+    return rate, {n: demand(rate, holdings[n], u) for n in groups}
+
+
+def amount_to_store(basket, normal, keep, rho, cap):
+    """How much of one good to put aside for next year.
+
+    Store until the last unit eaten today is worth the same as the `keep`
+    share of it that survives to next year, assuming next year is a normal one:
+        MU(basket - s) = keep * MU(normal + keep * s),   MU(x) ~ x^(rho - 1)
+    """
+    def gap(s):  # >0 means eating today is still worth more than storing
+        return (basket - s) ** (rho - 1) - keep * (normal + keep * s) ** (rho - 1)
+
+    if keep <= 0 or cap <= 0 or gap(0) >= 0:
+        return 0.0
+    lo, hi = 0.0, min(cap, basket * (1 - 1e-9))
+    if gap(hi) <= 0:
+        return hi
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if gap(mid) < 0 else (lo, mid)
+    return lo
+
+
 def harvests(cfg):
     """One harvest factor per product per year."""
     rng = np.random.default_rng(cfg.get("seed"))
@@ -80,93 +114,169 @@ def harvests(cfg):
     }, index=pd.RangeIndex(1, n + 1, name="year"))
 
 
-def run_year(cfg, harvest):
+def row(year, key, name, g, made, eaten, u, stored=(0.0, 0.0)):
+    return dict(year=year, scenario=key, group=name, households=g["households"],
+                produced_a=made[0], produced_b=made[1],
+                consumed_a=eaten[0], consumed_b=eaten[1],
+                stored_a=stored[0], stored_b=stored[1],
+                utility_per_household=utility(*eaten, u))
+
+
+def run_simple(cfg, h):
+    """Scenarios 0-3: no storage, so each year stands on its own."""
     groups, u = cfg["groups"], cfg["utility"]
-    rows, rate = [], None
-    for key in SCENARIOS:
-        share = cfg["split_time_share"] if key == "split_no_trade" else 1.0
-        made = {n: produce(g, share, harvest) for n, g in groups.items()}
-        if key == "specialise_and_trade":
-            rate = exchange_rate(groups, made, u)
-            eaten = {n: demand(rate, made[n], u) for n in groups}
-        else:
-            eaten = made
+    rows, rates = [], []
+    for year, r in h.iterrows():
+        luck = {"a": r.harvest_a, "b": r.harvest_b}
+        for key, harvest, share, traded in [
+            ("steady_trade", NORMAL, 1.0, True),
+            ("specialise_no_trade", luck, 1.0, False),
+            ("split_no_trade", luck, cfg["split_time_share"], False),
+            ("specialise_and_trade", luck, 1.0, True),
+        ]:
+            made = {n: produce(g, share, harvest) for n, g in groups.items()}
+            if traded:
+                rate, eaten = trade(groups, made, u)
+                if key == "specialise_and_trade":
+                    rates.append(rate)
+            else:
+                eaten = made
+            rows += [row(year, key, n, g, made[n], eaten[n], u) for n, g in groups.items()]
+    return rows, rates
+
+
+def run_storage(cfg, h, loss):
+    """Scenario 4: trade, then put some aside. Stock lasts one year only."""
+    groups, u = cfg["groups"], cfg["utility"]
+    keep = 1 - loss
+    _, normal = trade(groups, {n: produce(g, 1.0, NORMAL) for n, g in groups.items()}, u)
+    stock = {n: (0.0, 0.0) for n in groups}  # what each household put aside last year
+    rows, rates = [], []
+    for year, r in h.iterrows():
+        luck = {"a": r.harvest_a, "b": r.harvest_b}
+        made = {n: produce(g, 1.0, luck) for n, g in groups.items()}
+        old = {n: (keep * stock[n][0], keep * stock[n][1]) for n in groups}  # what survived
+        holdings = {n: (made[n][0] + old[n][0], made[n][1] + old[n][1]) for n in groups}
+        rate, basket = trade(groups, holdings, u)
+        rates.append(rate)
         for n, g in groups.items():
-            (pa, pb), (ca, cb) = made[n], eaten[n]
-            rows.append(dict(scenario=key, group=n, households=g["households"],
-                             produced_a=pa, produced_b=pb,
-                             consumed_a=ca, consumed_b=cb,
-                             utility_per_household=utility(ca, cb, u)))
-    return rows, rate
+            # Old stock can't be stored again, so only the fresh part of the basket can go back in.
+            stored = tuple(amount_to_store(basket[n][i], normal[n][i], keep, u["rho"],
+                                           cap=basket[n][i] - old[n][i]) for i in (0, 1))
+            eaten = (basket[n][0] - stored[0], basket[n][1] - stored[1])
+            rows.append(row(year, "trade_and_store", n, g, made[n], eaten, u, stored))
+            stock[n] = stored
+    return rows, rates
 
 
 def run(cfg):
     if not 0 < cfg["utility"]["rho"] < 1:
         sys.exit("utility.rho must be between 0 and 1")
     h = harvests(cfg)
-    rows, yearly = [], []
-    for year, r in h.iterrows():
-        year_rows, rate = run_year(cfg, {"a": r.harvest_a, "b": r.harvest_b})
-        rows += [dict(year=year, **row) for row in year_rows]
-        yearly.append(rate)
-    h["exchange_rate"] = yearly  # units of b per unit of a
-    return pd.DataFrame(rows), h
+    rows, rates = run_simple(cfg, h)
+    srows, srates = run_storage(cfg, h, cfg["storage"]["loss"])
+    h["exchange_rate"] = rates                     # units of b per unit of a, scenario 3
+    h["exchange_rate_with_storage"] = srates       # scenario 4
+    df = pd.DataFrame(rows + srows)
+    df["scenario"] = pd.Categorical(df.scenario, categories=list(SCENARIOS), ordered=True)
+    df["group"] = pd.Categorical(df.group, categories=list(cfg["groups"]), ordered=True)
+    return df.sort_values(["year", "scenario", "group"]).reset_index(drop=True), h
+
+
+def economy_average(df, n_years):
+    """Average utility per household per year, by scenario."""
+    total = (df.utility_per_household * df.households).groupby(df.scenario, observed=True).sum()
+    households = df[df.year == 1].groupby("scenario", observed=True).households.sum()
+    return total / households / n_years
+
+
+def storage_sweep(cfg, h, losses):
+    """Scenario 4 rerun at different storage losses, compared with no storage."""
+    base = economy_average(pd.DataFrame(run_simple(cfg, h)[0]), len(h))["specialise_and_trade"]
+    out = []
+    for loss in losses:
+        d = pd.DataFrame(run_storage(cfg, h, loss)[0])
+        avg = economy_average(d, len(h))["trade_and_store"]
+        stores = ((d.stored_a + d.stored_b) > 1e-9).groupby(d.year).any().mean()
+        out.append(dict(loss=loss, utility=avg, gain_vs_no_storage=avg / base - 1,
+                        years_storing=stores))
+    return pd.DataFrame(out)
 
 
 # ---------------------------------------------------------------- reporting
 def summarise(df, years, cfg):
     A, B = cfg["products"]["a"], cfg["products"]["b"]
     n = len(years)
+    loss = cfg["storage"]["loss"]
 
     print(f"\nEXCHANGE RATE over {n} years (how much {B} one {A} buys)")
-    er = years.exchange_rate
-    print(f"  average {er.mean():.3f}   lowest {er.min():.3f} (year {er.idxmin()})"
-          f"   highest {er.max():.3f} (year {er.idxmax()})")
+    for col, label in [("exchange_rate", "trade only"), ("exchange_rate_with_storage", "trade + store")]:
+        er = years[col]
+        print(f"  {label:14s} average {er.mean():.3f}   lowest {er.min():.3f}   highest {er.max():.3f}"
+              f"   ups and downs {er.std():.3f}")
+
+    s4 = df[df.scenario == "trade_and_store"]
+    by_year = s4.assign(sa=s4.stored_a * s4.households, sb=s4.stored_b * s4.households).groupby("year")
+    stored = by_year[["sa", "sb"]].sum()
+    made = by_year.apply(lambda d: pd.Series({"a": (d.produced_a * d.households).sum(),
+                                               "b": (d.produced_b * d.households).sum()}))
+    print(f"\nSTORAGE ({loss:.0%} lost per year, one year max)")
+    print(f"  years anything was stored: {((stored.sa + stored.sb) > 1e-9).sum()} of {n}")
+    print(f"  average put aside: {stored.sa.mean():.0f} {A} ({(stored.sa / made.a).mean():.1%} of harvest),"
+          f" {stored.sb.mean():.0f} {B} ({(stored.sb / made.b).mean():.1%} of harvest)")
+    print(f"  lost to spoilage per year: {loss * stored.sa.mean():.0f} {A}, {loss * stored.sb.mean():.0f} {B}")
 
     print("\nFIRST 10 YEARS")
-    head = years.head(10).rename(columns={"harvest_a": f"{A} harvest", "harvest_b": f"{B} harvest",
-                                          "exchange_rate": f"{B} per {A}"})
+    head = years.head(10).copy()
+    head[f"{A} stored"] = stored.sa.head(10)
+    head[f"{B} stored"] = stored.sb.head(10)
+    head = head.rename(columns={"harvest_a": f"{A} harvest", "harvest_b": f"{B} harvest",
+                                "exchange_rate": "rate (trade)",
+                                "exchange_rate_with_storage": "rate (store)"})
     print(head.round(2).to_string())
 
     print(f"\nUTILITY PER HOUSEHOLD across {n} years")
-    s = (df.groupby(["scenario", "group"], sort=False).utility_per_household
+    s = (df.groupby(["scenario", "group"], observed=True).utility_per_household
            .agg(average="mean", worst_year="min", best_year="max", ups_and_downs="std"))
-    s.index = s.index.set_levels(s.index.levels[0].map(SCENARIOS), level=0)
+    s = s.rename(index=SCENARIOS, level=0)
     print(s.round(2).to_string())
 
-    df = df.assign(total_u=df.utility_per_household * df.households)
-    tot = df.groupby("scenario", sort=False).total_u.sum() / n
-    gain = (tot / tot["split_no_trade"] - 1)
-    print("\nWHOLE ECONOMY, average year")
+    avg = economy_average(df, n)
+    print("\nWHOLE ECONOMY, average utility per household per year")
     for k, label in SCENARIOS.items():
-        print(f"  {label:26s} total utility {tot[k]:7.1f}   vs split {gain[k]:+.1%}")
+        print(f"  {label:28s} {avg[k]:6.3f}   vs split {avg[k] / avg['split_no_trade'] - 1:+6.1%}"
+              f"   vs trade only {avg[k] / avg['specialise_and_trade'] - 1:+6.2%}")
 
 
 # Reference categorical palette slots, text and grid inks
-BLUE, YELLOW = "#257de0", "#f2a600"            # product a / group making a; product b / group making b
-SCEN = ["#f47230", "#00b894", "#6a4ce2"]      # orange, aqua, violet for the three scenarios
+BLUE, YELLOW = "#257de0", "#f2a600"   # product a / group making a; product b / group making b
+SCEN_COLOR = {
+    "steady_trade": "#999999",         # neutral: it's the benchmark
+    "specialise_no_trade": "#f47230",  # orange
+    "split_no_trade": "#00b894",       # aqua
+    "specialise_and_trade": "#6a4ce2",  # violet
+    "trade_and_store": "#ee7fac",       # magenta
+}
 INK, INK2, GRID = "#191919", "#666666", "#e5e5e5"
 
 
-def style(ax, xgrid=False):
+def style(ax):
     ax.spines[["top", "right"]].set_visible(False)
     ax.spines[["left", "bottom"]].set_color(GRID)
     ax.tick_params(colors=INK2, length=0)
     ax.grid(axis="y", color=GRID, linewidth=0.8)
-    if xgrid:
-        ax.grid(axis="x", color=GRID, linewidth=0.8)
     ax.set_axisbelow(True)
 
 
-def chart(df, years, cfg):
+def chart(df, years, sweep, cfg):
     A, B = cfg["products"]["a"], cfg["products"]["b"]
     groups = list(cfg["groups"])
     group_color = {g: BLUE if cfg["groups"][g]["specialises_in"] == "a" else YELLOW for g in groups}
     plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": INK2})
 
     # 1. Average utility per household by scenario, one bar per group
-    avg = df.groupby(["scenario", "group"]).utility_per_household.mean()
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+    avg = df.groupby(["scenario", "group"], observed=True).utility_per_household.mean()
+    fig, ax = plt.subplots(figsize=(10, 4.8))
     style(ax)
     width, gap = 0.36, 0.02
     for i, g in enumerate(groups):
@@ -174,18 +284,19 @@ def chart(df, years, cfg):
         xs = [x + (i - 0.5) * (width + gap) for x in range(len(SCENARIOS))]
         bars = ax.bar(xs, vals, width, color=group_color[g], label=g)
         ax.bar_label(bars, fmt="%.2f", color=INK2, fontsize=9, padding=3)
-    ax.set_xticks(range(len(SCENARIOS)), SCENARIOS.values())
+    ax.set_xticks(range(len(SCENARIOS)), [l.replace(", ", ",\n").replace(" + ", " +\n")
+                                         for l in SCENARIOS.values()])
     ax.set_ylabel("Average utility per household")
     ax.set_title(f"Wellbeing per household, average over {len(years)} years",
                  loc="left", fontweight="bold")
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncols=2)
     fig.tight_layout()
     fig.savefig(OUT / "utility_by_scenario.png", dpi=150)
     plt.close(fig)
 
-    # 2. Over time: harvests -> exchange rate -> wellbeing
-    fig, (h_ax, r_ax, u_ax) = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
-    for ax in (h_ax, r_ax, u_ax):
+    # 2. Over time: harvests -> stock -> wellbeing
+    fig, (h_ax, s_ax, u_ax) = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
+    for ax in (h_ax, s_ax, u_ax):
         style(ax)
 
     h_ax.axhline(1, color=INK2, linewidth=1, linestyle=":")
@@ -195,21 +306,49 @@ def chart(df, years, cfg):
     h_ax.set_title("Harvest luck each year (1 = normal)", loc="left", fontweight="bold")
     h_ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncols=2, fontsize=9)
 
-    r_ax.plot(years.index, years.exchange_rate, color=INK, linewidth=2)
-    r_ax.set_ylabel(f"{B} per {A}")
-    r_ax.set_title(f"Exchange rate: how much {B} one {A} buys", loc="left", fontweight="bold")
+    s4 = df[df.scenario == "trade_and_store"]
+    stock = (s4.assign(a=s4.stored_a * s4.households, b=s4.stored_b * s4.households)
+               .groupby("year")[["a", "b"]].sum())
+    s_ax.plot(stock.index, stock.a, color=BLUE, linewidth=2, label=A)
+    s_ax.plot(stock.index, stock.b, color=YELLOW, linewidth=2, label=B)
+    s_ax.set_ylabel("Units put aside")
+    s_ax.set_ylim(bottom=0)
+    s_ax.set_title(f"Scenario 4: put aside for next year ({cfg['storage']['loss']:.0%} spoils)",
+                   loc="left", fontweight="bold")
+    s_ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncols=2, fontsize=9)
 
     econ = (df.assign(t=df.utility_per_household * df.households)
-              .groupby(["year", "scenario"]).t.sum()
+              .groupby(["year", "scenario"], observed=True).t.sum()
             / sum(g["households"] for g in cfg["groups"].values())).unstack()
-    for color, (key, label) in zip(SCEN, SCENARIOS.items()):
-        u_ax.plot(econ.index, econ[key], color=color, linewidth=2, label=label)
+    for key, label in SCENARIOS.items():
+        dash = (0, (4, 2)) if key == "steady_trade" else "-"
+        u_ax.plot(econ.index, econ[key], color=SCEN_COLOR[key], linewidth=2, linestyle=dash,
+                  label=label)
     u_ax.set_ylabel("Utility per household")
     u_ax.set_title("Average wellbeing", loc="left", fontweight="bold")
     u_ax.set_xlabel("Year")
-    u_ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncols=3, fontsize=9)
+    u_ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncols=3, fontsize=8)
     fig.tight_layout()
     fig.savefig(OUT / "over_time.png", dpi=150)
+    plt.close(fig)
+
+    # 3. How storage pays as spoilage changes
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    style(ax)
+    x = sweep.loss * 100
+    ax.plot(x, sweep.gain_vs_no_storage * 100, color=SCEN_COLOR["trade_and_store"],
+            linewidth=2, marker="o", markersize=6)
+    chosen = sweep[np.isclose(sweep.loss, cfg["storage"]["loss"])]
+    for _, r in chosen.iterrows():
+        ax.annotate(f"your setting: {r.loss:.0%} loss, {r.gain_vs_no_storage:+.2%}",
+                    (r.loss * 100, r.gain_vs_no_storage * 100), xytext=(12, 8),
+                    textcoords="offset points", color=INK2, fontsize=9)
+    ax.set_xlabel("Share lost in storage per year (%)")
+    ax.set_ylabel("Gain vs trade only (%)")
+    ax.set_ylim(bottom=0)
+    ax.set_title("What storage adds on top of trade", loc="left", fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(OUT / "storage_vs_loss.png", dpi=150)
     plt.close(fig)
 
 
@@ -219,10 +358,20 @@ def main():
     OUT.mkdir(exist_ok=True)
     df, years = run(cfg)
     summarise(df, years, cfg)
+
+    losses = sorted({0, 0.025, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, cfg["storage"]["loss"]})
+    sweep = storage_sweep(cfg, harvests(cfg), losses)
+    print("\nWHAT IF storage loss were different? (scenario 4 vs 3)")
+    print(sweep.assign(loss=sweep.loss.map("{:.1%}".format),
+                       gain_vs_no_storage=sweep.gain_vs_no_storage.map("{:+.2%}".format),
+                       years_storing=sweep.years_storing.map("{:.0%}".format))
+               .round(3).to_string(index=False))
+
     df.to_csv(OUT / "results.csv", index=False)
     years.to_csv(OUT / "yearly.csv")
-    chart(df, years, cfg)
-    print(f"\nWrote results.csv, yearly.csv and two charts to {OUT}/")
+    sweep.to_csv(OUT / "storage_sweep.csv", index=False)
+    chart(df, years, sweep, cfg)
+    print(f"\nWrote results.csv, yearly.csv, storage_sweep.csv and three charts to {OUT}/")
 
 
 if __name__ == "__main__":
