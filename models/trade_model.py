@@ -4,9 +4,8 @@ Products a, b, c (by default Fish, Bread, Wine). Wine is worth more but isn't
 food: a household must eat a minimum amount of food each year, or it has a
 hungry year (utility 0 that year).
 
-Scenarios 0-5: each group is better at its own product (comparative advantage).
-  0. steady_split         - split time evenly, no trade, every harvest normal (no luck)
-  1. specialise_no_trade - each household makes only its own product and eats only that
+Scenarios 1-5: each group is better at its own product (comparative advantage).
+  1. steady_split         - split time evenly, no trade, every harvest normal (no luck)
   2. split_no_trade       - each household splits its time evenly across all products
   3. specialise_and_trade - each household makes only its own product, then trades
   4. trade_and_store      - as 3, plus storage after trading (rules per product in inputs)
@@ -25,7 +24,7 @@ Scenario 9: gold money instead of barter.
                             saving part of it. Tracked household by household,
                             each with its own luck as well.
 
-All scenarios except 0 face the same random harvests.
+All scenarios except 1 face the same random harvests.
 
 Run:  python models/trade_model.py [path/to/inputs.yaml]
 """
@@ -48,8 +47,7 @@ P = ("a", "b", "c")
 NUMERAIRE = 1  # prices are quoted in units of product b
 
 SCENARIOS = {
-    "steady_split": "0. Split time, steady harvests",
-    "specialise_no_trade": "1. Specialise, no trade",
+    "steady_split": "1. Split time, steady harvests",
     "split_no_trade": "2. Split time, no trade",
     "specialise_and_trade": "3. Specialise + trade",
     "trade_and_store": "4. Trade + store",
@@ -63,7 +61,6 @@ SCENARIOS = {
 # or "bonus" (same skills, full-time bonus); choose: households switch product
 SETUP = {
     "steady_split":         dict(mode="split", trade=False, store=False, steady=True),
-    "specialise_no_trade":  dict(mode="specialise", trade=False, store=False),
     "split_no_trade":       dict(mode="split", trade=False, store=False),
     "specialise_and_trade": dict(mode="specialise", trade=True, store=False),
     "trade_and_store":      dict(mode="specialise", trade=True, store=True),
@@ -561,7 +558,6 @@ PRODUCT_COLOR = {"a": "#257de0", "b": "#f2a600", "c": "#ec4647"}  # blue, yellow
 # Scenarios 6a/6b reuse the hue of their counterpart (2 split, 3 trade) dashed.
 SCEN_STYLE = {
     "steady_split":         ("#999999", (0, (4, 2))),
-    "specialise_no_trade":  ("#f47230", "-"),
     "split_no_trade":       ("#00b894", "-"),
     "specialise_and_trade": ("#6a4ce2", "-"),
     "trade_and_store":      ("#ee7fac", "-"),
@@ -618,7 +614,7 @@ def chart(df, years, sweep, cfg):
         bars = ax.bar(xs, vals, width, color=gcolor[g], label=f"{g} (or makers of {name[cfg['groups'][g]['specialises_in']]})")
         ax.bar_label(bars, fmt="%.1f", color=INK2, fontsize=7.5, padding=3)
     ax.set_ylim(top=ax.get_ylim()[1] * 1.12)
-    for x, text in ((5.5, "same skills for everyone →"), (8.5, "gold money →")):
+    for x, text in ((4.5, "same skills for everyone →"), (7.5, "gold money →")):
         ax.axvline(x, color=GRID, linewidth=1)
         ax.text(x + 0.1, ax.get_ylim()[1] * 0.97, text, color=INK2, fontsize=9, va="top")
     ax.set_xticks(range(len(SCENARIOS)), [l.replace(", ", ",\n").replace(" + ", " +\n")
@@ -667,7 +663,7 @@ def chart(df, years, sweep, cfg):
         ax.set_title(f"Held in storage at year end: {SCENARIOS[key]}", loc="left", fontweight="bold")
         legend_above(ax, ncols=3)
 
-    wellbeing(u_ax, df, cfg, list(SCENARIOS)[:6])
+    wellbeing(u_ax, df, cfg, list(SCENARIOS)[:5])
     legend_above(u_ax, ncols=3)
     fig.tight_layout()
     fig.savefig(OUT / "over_time.png", dpi=150)
