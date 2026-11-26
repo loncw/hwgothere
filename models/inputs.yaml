@@ -1,0 +1,32 @@
+# Two-good trade model: inputs
+# Change numbers here, then run:  python models/trade_model.py
+
+products:
+  a: Fish
+  b: Bread
+
+# Each group is a set of identical households.
+# max_output = how much ONE household makes in a year if it spends ALL its
+# time on that product. Splitting time gives a straight-line mix of the two.
+groups:
+  fishers:
+    households: 50
+    specialises_in: a        # what they make in the "specialise" scenarios
+    max_output: { a: 120, b: 40 }
+  bakers:
+    households: 50
+    specialises_in: b
+    max_output: { a: 40, b: 120 }
+
+# Utility of ONE household for a year's consumption:
+#   U = weight_a * a^rho + weight_b * b^rho
+# - weights: how much people value each product
+# - rho (between 0 and 1): diminishing returns. Lower rho means people want
+#   variety more. Close to 1 means the goods are nearly interchangeable.
+utility:
+  weight_a: 0.5
+  weight_b: 0.5
+  rho: 0.5
+
+# Time share each household spends on its OWN product in the "split" scenario.
+split_time_share: 0.5

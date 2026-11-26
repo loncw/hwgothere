@@ -1,0 +1,7 @@
+scenario,group,households,produced_a,produced_b,consumed_a,consumed_b,utility_per_household
+specialise_no_trade,fishers,50,120.0,0.0,120.0,0.0,5.477225575051661
+specialise_no_trade,bakers,50,0.0,120.0,0.0,120.0,5.477225575051661
+split_no_trade,fishers,50,60.0,20.0,60.0,20.0,6.109051323707207
+split_no_trade,bakers,50,20.0,60.0,20.0,60.0,6.109051323707207
+specialise_and_trade,fishers,50,120.0,0.0,60.0,60.0,7.745966692414834
+specialise_and_trade,bakers,50,0.0,120.0,60.0,60.0,7.745966692414834
