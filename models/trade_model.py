@@ -1,19 +1,31 @@
-"""Three-good economy over many years: what are trade and storage worth?
+"""Three-good economy over many years: what are trade, storage and specialisation worth?
 
 Products a, b, c (by default Fish, Bread, Wine). Wine is worth more but isn't
 food: a household must eat a minimum amount of food each year, or it has a
 hungry year (utility 0 that year).
 
-Scenarios:
+Scenarios 0-5: each group is better at its own product (comparative advantage).
   0. steady_split         - split time evenly, no trade, every harvest normal (no luck)
   1. specialise_no_trade - each household makes only its own product and eats only that
   2. split_no_trade       - each household splits its time evenly across all products
   3. specialise_and_trade - each household makes only its own product, then trades
-                            at the prices that clear every market
   4. trade_and_store      - as 3, plus storage after trading (rules per product in inputs)
   5. split_and_store      - as 2 (no trade), plus the same storage option
 
-Scenarios 1-5 face the same random harvests.
+Scenarios 6-8: everyone has the same skills; working full-time on one product
+can give a bonus (see full_time_bonus in inputs).
+  6. bonus_split          - split time evenly, no trade
+  7. bonus_trade          - specialise (same mix as the groups) and trade
+  8. choose_product       - specialise and trade, but households can switch
+                            product each year, and each extra producer of a
+                            product adds less than the one before (crowding)
+
+Scenario 9: gold money instead of barter.
+  9. gold                 - as 3, but households sell for gold and buy with gold,
+                            saving part of it. Tracked household by household,
+                            each with its own luck as well.
+
+All scenarios except 0 face the same random harvests.
 
 Run:  python models/trade_model.py [path/to/inputs.yaml]
 """
@@ -42,20 +54,31 @@ SCENARIOS = {
     "specialise_and_trade": "3. Specialise + trade",
     "trade_and_store": "4. Trade + store",
     "split_and_store": "5. Split time + store",
+    "bonus_split": "6. Same skills, split time",
+    "bonus_trade": "7. Same skills, specialise + trade",
+    "choose_product": "8. Choose product, crowding",
+    "gold": "9. Gold money",
 }
-# key: (how time is used, trade?, store?, steady harvests?)
+# mode: how time is used; tech: "groups" (each group better at its own product)
+# or "bonus" (same skills, full-time bonus); choose: households switch product
 SETUP = {
-    "steady_split": ("split", False, False, True),
-    "specialise_no_trade": ("specialise", False, False, False),
-    "split_no_trade": ("split", False, False, False),
-    "specialise_and_trade": ("specialise", True, False, False),
-    "trade_and_store": ("specialise", True, True, False),
-    "split_and_store": ("split", False, True, False),
+    "steady_split":         dict(mode="split", trade=False, store=False, steady=True),
+    "specialise_no_trade":  dict(mode="specialise", trade=False, store=False),
+    "split_no_trade":       dict(mode="split", trade=False, store=False),
+    "specialise_and_trade": dict(mode="specialise", trade=True, store=False),
+    "trade_and_store":      dict(mode="specialise", trade=True, store=True),
+    "split_and_store":      dict(mode="split", trade=False, store=True),
+    "bonus_split":          dict(mode="split", trade=False, store=False, tech="bonus"),
+    "bonus_trade":          dict(mode="specialise", trade=True, store=False, tech="bonus"),
+    "choose_product":       dict(mode="specialise", trade=True, store=False, tech="bonus",
+                                 choose=True),
+    "gold":                 dict(mode="specialise", trade=True, store=False, money=True),
 }
 STORAGE_PAIRS = [  # (with storage, same scenario without storage)
     ("trade_and_store", "specialise_and_trade"),
     ("split_and_store", "split_no_trade"),
 ]
+TRADED = [k for k, s in SETUP.items() if s["trade"] and not s.get("money")]
 
 
 class Model:
@@ -69,7 +92,11 @@ class Model:
         self.food = np.array([p in cfg["subsistence"]["food"] for p in P])
         self.minimum = cfg["subsistence"]["minimum"]
         self.groups = cfg["groups"]
+        self.names = list(self.groups)
+        self.own = [P.index(g["specialises_in"]) for g in self.groups.values()]
         self.sizes = np.array([g["households"] for g in self.groups.values()], dtype=float)
+        self.bonus = cfg.get("full_time_bonus", {})
+        self.choice = cfg.get("choose_product", {})
 
     # ------------------------------------------------------------ households
     def utility(self, x):
@@ -77,21 +104,43 @@ class Model:
             return 0.0  # hungry year
         return float(self.w @ x ** self.rho)
 
-    def produce(self, group, mode, harvest):
-        if mode == "split":
-            time = np.full(len(P), 1 / len(P))
-        else:
-            time = np.array([p == group["specialises_in"] for p in P], dtype=float)
-        return np.array([group["max_output"][p] for p in P]) * time * harvest
+    def output(self, setup, sizes, harvest):
+        """Output of one household in each group (rows) of each product (columns)."""
+        n = len(P)
+        out = np.zeros((len(self.names), n))
+        for j, g in enumerate(self.groups.values()):
+            if setup.get("tech", "groups") == "groups":
+                full = np.array([g["max_output"][p] for p in P], dtype=float)
+                time = (np.full(n, 1 / n) if setup["mode"] == "split"
+                        else np.eye(n)[self.own[j]])
+                out[j] = full * time
+            elif setup["mode"] == "split":
+                out[j] = np.array([self.bonus[p]["part_time_rate"] for p in P]) / n
+            else:
+                i = self.own[j]
+                crowd = self.crowding(sizes[j]) if setup.get("choose") else 1.0
+                out[j, i] = self.bonus[P[i]]["full_time"] * crowd
+        return out * harvest
+
+    def crowding(self, count):
+        """Average output per producer, as a share of the first producer's output,
+        when each extra producer makes `crowding` less than the one before."""
+        d = self.choice.get("crowding", 0)
+        if d <= 0 or count <= 0:
+            return 1.0
+        return (1 - (1 - d) ** count) / (count * d)
 
     def _free_demand(self, prices, income):
         x = (self.w / prices) ** (1 / (1 - self.rho))
         return x * income / (prices @ x)
 
     def demand(self, prices, endowment):
-        """Best bundle a household can buy by trading `endowment` at `prices`,
-        making sure it eats at least the food minimum if it can afford to."""
-        income = prices @ endowment
+        """Best bundle a household can buy by trading `endowment` at `prices`."""
+        return self.spend(prices, prices @ endowment)
+
+    def spend(self, prices, income):
+        """Best bundle a household can buy with `income`, making sure it eats at
+        least the food minimum if it can afford to."""
         x = self._free_demand(prices, income)
         if x[self.food].sum() >= self.minimum:
             return x
@@ -108,10 +157,10 @@ class Model:
         return x
 
     # ------------------------------------------------------------ markets
-    def clear(self, holdings, guess=None):
+    def clear(self, holdings, sizes, guess=None):
         """Prices (in units of b) at which every market clears. Returns prices, baskets."""
         others = [i for i in range(len(P)) if i != NUMERAIRE]
-        supply = self.sizes @ holdings
+        supply = sizes @ holdings
 
         def prices_from(z):
             p = np.ones(len(P))
@@ -120,7 +169,7 @@ class Model:
 
         def excess(z):
             p = prices_from(z)
-            d = self.sizes @ np.array([self.demand(p, h) for h in holdings])
+            d = sizes @ np.array([self.demand(p, h) for h in holdings])
             return (d - supply)[others] / supply[others]
 
         z0 = np.log(guess[others]) if guess is not None else np.zeros(len(others))
@@ -130,30 +179,57 @@ class Model:
         p = prices_from(sol.x)
         return p, np.array([self.demand(p, h) for h in holdings])
 
+    def switch(self, sizes, prices):
+        """Scenario 8: up to `switches_per_year` households move, one at a time, from
+        the product paying least to the one that would pay them most (at these prices,
+        in a normal year)."""
+        sizes = sizes.copy()
+        full = np.array([self.bonus[P[i]]["full_time"] for i in self.own])
+        value = prices[self.own] * full
+
+        def pay(j, count):
+            return value[j] * self.crowding(count)
+
+        for _ in range(int(self.choice.get("switches_per_year", 0))):
+            stay = np.array([pay(j, n) if n > 1 else np.inf for j, n in enumerate(sizes)])
+            src = int(np.argmin(stay))
+            join = np.array([pay(j, n + 1) if j != src else -np.inf for j, n in enumerate(sizes)])
+            dst = int(np.argmax(join))
+            if join[dst] <= stay[src] + 1e-9:
+                break
+            sizes[src] -= 1
+            sizes[dst] += 1
+        return sizes
+
     # ------------------------------------------------------------ simulation
     def simulate(self, key, h, storage):
-        mode, traded, stores, steady = SETUP[key]
-        groups, names = list(self.groups.values()), list(self.groups)
+        setup = SETUP[key]
+        traded, stores, steady = setup["trade"], setup["store"], setup.get("steady", False)
+        n_g = len(self.names)
+        sizes = (np.array([self.choice["start"][self.groups[g]["specialises_in"]]
+                           for g in self.names], dtype=float)
+                 if setup.get("choose") else self.sizes.copy())
         rules = [storage[p] for p in P]
         keep = np.array([1 - r["loss"] for r in rules])
-        normal_made = np.array([self.produce(g, mode, np.ones(len(P))) for g in groups])
-        normal = self.clear(normal_made)[1] if traded else normal_made
-        # stock[j][i] = amounts held by household j of product i, by age (newest first)
-        stock = [[np.zeros(_layers(r)) for r in rules] for _ in groups]
-        prices, rows, price_log = None, [], []
+        normal_made = self.output(setup, sizes, np.ones(len(P)))
+        normal = self.clear(normal_made, sizes)[1] if traded else normal_made
+        # stock[j][i] = amounts held by a household in group j of product i, by age (newest first)
+        stock = [[np.zeros(_layers(r)) for r in rules] for _ in range(n_g)]
+        prices, rows, log = None, [], []
         for year, r in h.iterrows():
             harvest = np.ones(len(P)) if steady else np.array([r[f"harvest_{p}"] for p in P])
-            made = np.array([self.produce(g, mode, harvest) for g in groups])
-            for j in range(len(groups)):          # a year of spoilage
+            made = self.output(setup, sizes, harvest)
+            for j in range(n_g):                  # a year of spoilage
                 for i in range(len(P)):
                     stock[j][i] = stock[j][i] * keep[i]
             holdings = made + np.array([[s.sum() for s in st] for st in stock])
             if traded:
-                prices, basket = self.clear(holdings, prices)
-                price_log.append(prices.copy())
+                prices, basket = self.clear(holdings, sizes, prices)
+                log.append(dict(zip([f"price_{p}" for p in P], prices),
+                                **{f"makers_{P[self.own[j]]}": sizes[j] for j in range(n_g)}))
             else:
                 basket = holdings
-            for j in range(len(groups)):
+            for j in range(n_g):
                 put_aside = np.zeros(len(P))
                 if stores:
                     layers = [_after_trade(made[j, i], stock[j][i], basket[j, i]) for i in range(len(P))]
@@ -165,16 +241,79 @@ class Model:
                                 for i, lay in enumerate(layers)]
                 eaten = basket[j] - put_aside
                 rows.append(dict(
-                    year=year, scenario=key, group=names[j], households=groups[j]["households"],
+                    year=year, scenario=key, group=self.names[j], households=int(sizes[j]),
                     **{f"produced_{p}": made[j, i] for i, p in enumerate(P)},
                     **{f"consumed_{p}": eaten[i] for i, p in enumerate(P)},
                     **{f"stored_{p}": put_aside[i] for i, p in enumerate(P)},
                     food=eaten[self.food].sum(),
                     hungry=bool(eaten[self.food].sum() < self.minimum - 1e-9),
                     utility_per_household=self.utility(eaten)))
-        prices = (pd.DataFrame(price_log, index=h.index, columns=[f"price_{p}" for p in P])
-                  if traded else None)
-        return rows, prices
+            if setup.get("choose"):
+                sizes = self.switch(sizes, prices)  # takes effect next year
+        yearly = pd.DataFrame(log, index=h.index) if traded else None
+        return rows, yearly
+
+    def spend_many(self, prices, budgets):
+        """spend() for many households at once."""
+        base = (self.w / prices) ** (1 / (1 - self.rho))
+        x = np.outer(budgets / (prices @ base), base)
+        for i in np.where(x[:, self.food].sum(1) < self.minimum)[0]:
+            x[i] = self.spend(prices, budgets[i])
+        return x
+
+    def simulate_gold(self, h):
+        """Scenario 9: every household sells its output for gold, then spends a share
+        of (income + gold held) on goods and keeps the rest as gold."""
+        g = self.cfg["gold"]
+        phi, luck = g["spend_share"], g.get("household_luck", 0)
+        grp = np.repeat(np.arange(len(self.names)), self.sizes.astype(int))
+        n_hh = len(grp)
+        base = self.output(SETUP["specialise_and_trade"], self.sizes, np.ones(len(P)))[grp]
+        rng = np.random.default_rng((self.cfg.get("seed") or 0) + 1)
+        own_luck = rng.uniform(1 - luck, 1 + luck, (len(h), n_hh))
+        gold = np.full(n_hh, float(g["start"]))
+        total_gold = gold.sum()
+        # first guess: barter prices, scaled so spending matches the gold in circulation
+        rel = self.clear(base[np.unique(grp, return_index=True)[1]], self.sizes)[0]
+        prices = rel * (phi / (1 - phi) * total_gold) / (base @ rel).sum()
+        rows, log = [], []
+        for t, (year, r) in enumerate(h.iterrows()):
+            made = base * np.array([r[f"harvest_{p}"] for p in P]) * own_luck[t][:, None]
+            supply = made.sum(0)
+
+            def budgets(p):
+                have = made @ p + gold
+                need = self.minimum * p[self.food].min() * (1 + 1e-9)
+                return have, np.maximum(phi * have, np.minimum(have, need))
+
+            def excess(z):
+                p = np.exp(z)
+                return (self.spend_many(p, budgets(p)[1]).sum(0) - supply) / supply
+
+            sol = root(excess, np.log(prices), method="hybr")
+            if not sol.success or np.abs(excess(sol.x)).max() > 1e-6:
+                sol = root(excess, np.log(prices), method="lm")
+            prices = np.exp(sol.x)
+            have, spent = budgets(prices)
+            eaten = self.spend_many(prices, spent)
+            income = made @ prices
+            gold = have - spent
+            for i in range(n_hh):
+                rows.append(dict(
+                    year=year, scenario="gold", group=self.names[grp[i]], households=1,
+                    household=i,
+                    **{f"produced_{p}": made[i, k] for k, p in enumerate(P)},
+                    **{f"consumed_{p}": eaten[i, k] for k, p in enumerate(P)},
+                    **{f"stored_{p}": 0.0 for p in P},
+                    food=eaten[i, self.food].sum(),
+                    hungry=bool(eaten[i, self.food].sum() < self.minimum - 1e-9),
+                    utility_per_household=self.utility(eaten[i]),
+                    income_gold=income[i], spent_gold=spent[i], gold=gold[i]))
+            log.append(dict(**{f"gold_price_{p}": prices[k] for k, p in enumerate(P)},
+                            gini_gold=gini(gold), gini_income=gini(income),
+                            total_gold=gold.sum()))
+        assert abs(gold.sum() - total_gold) < 1e-6 * total_gold
+        return rows, pd.DataFrame(log, index=h.index)
 
     def _keep_fed(self, basket, s):
         """Never store so much food that the household goes hungry."""
@@ -184,6 +323,13 @@ class Model:
             s = s.copy()
             s[self.food] *= spare / stored_food if stored_food > 0 else 0
         return s
+
+
+def gini(x):
+    """0 = everyone has the same, 1 = one household has everything."""
+    x = np.sort(np.asarray(x, dtype=float))
+    n = len(x)
+    return float((2 * np.arange(1, n + 1) - n - 1) @ x / (n * x.sum()))
 
 
 # ---------------------------------------------------------------- storage helpers
@@ -260,10 +406,17 @@ def run(cfg):
     h = harvests(cfg)
     rows, years = [], h.copy()
     for key in SCENARIOS:
-        r, prices = m.simulate(key, h, cfg["storage"])
+        if SETUP[key].get("money"):
+            r, yearly = m.simulate_gold(h)
+            rows += r
+            years = years.join(yearly)
+            continue
+        r, yearly = m.simulate(key, h, cfg["storage"])
         rows += r
-        if prices is not None:
-            years = years.join(prices.drop(columns=f"price_{P[NUMERAIRE]}").add_suffix(f"_{key}"))
+        if yearly is not None:
+            keep = [c for c in yearly if c != f"price_{P[NUMERAIRE]}"
+                    and (c.startswith("price") or SETUP[key].get("choose"))]
+            years = years.join(yearly[keep].add_suffix(f"_{key}"))
     df = pd.DataFrame(rows)
     df["scenario"] = pd.Categorical(df.scenario, categories=list(SCENARIOS), ordered=True)
     df["group"] = pd.Categorical(df.group, categories=list(cfg["groups"]), ordered=True)
@@ -272,10 +425,17 @@ def run(cfg):
 
 def economy_average(df):
     """Average utility per household per year, by scenario."""
-    n_years = df.year.nunique()
     total = (df.utility_per_household * df.households).groupby(df.scenario, observed=True).sum()
-    households = df[df.year == df.year.min()].groupby("scenario", observed=True).households.sum()
-    return total / households / n_years
+    households = (df.households).groupby(df.scenario, observed=True).sum()
+    return total / households
+
+
+def group_average(df):
+    """Average utility per household per year, by scenario and group (weighted by
+    how many households were in the group each year)."""
+    g = df.assign(t=df.utility_per_household * df.households).groupby(
+        ["scenario", "group"], observed=True)
+    return g.t.sum() / g.households.sum()
 
 
 def sweep_products(cfg):
@@ -306,7 +466,7 @@ def stock_by_year(df, key):
 
 
 def describe_storage(name, v):
-    if not v["max_years"] and v["max_years"] is not None:
+    if v["max_years"] == 0:
         return f"{name}: can't be stored"
     keeps = "keeps forever" if v["max_years"] is None else f"keeps {v['max_years']} years"
     return f"{name}: {keeps}, {v['loss']:.0%} lost per year"
@@ -318,13 +478,13 @@ def summarise(df, years, cfg):
     n = df.year.nunique()
 
     print(f"\nPRICES over {n} years, in {num}")
-    for key in ("specialise_and_trade", "trade_and_store"):
-        print(f"  {SCENARIOS[key]}")
+    for key in TRADED:
+        parts = []
         for p in P:
             if p != P[NUMERAIRE]:
                 s = years[f"price_{p}_{key}"]
-                print(f"    1 {name[p]:6s} = average {s.mean():.2f} {num}"
-                      f"   (lowest {s.min():.2f}, highest {s.max():.2f})")
+                parts.append(f"1 {name[p]} = {s.mean():.2f} ({s.min():.2f}-{s.max():.2f})")
+        print(f"  {SCENARIOS[key]:36s} " + "   ".join(parts))
 
     print(f"\nHUNGRY YEARS per household (out of {n})")
     hungry = df.groupby(["scenario", "group"], observed=True).hungry.mean() * n
@@ -339,29 +499,77 @@ def summarise(df, years, cfg):
               + f"   | held after year {n}: "
               + ", ".join(f"{st[p].iloc[-1]:.0f} {name[p]}" for p in P))
 
-    print(f"\nUTILITY PER HOUSEHOLD across {n} years")
-    s = (df.groupby(["scenario", "group"], observed=True).utility_per_household
-           .agg(average="mean", worst_year="min", best_year="max"))
+    key = "choose_product"
+    cols = [f"makers_{p}_{key}" for p in P]
+    print(f"\nSCENARIO 8: households making each product "
+          f"({cfg['choose_product']['crowding']:.0%} crowding, "
+          f"{cfg['choose_product']['switches_per_year']} switches a year)")
+    for y in sorted({1, 2, 5, 10, 20, 50, n} & set(years.index)):
+        print(f"  year {y:3d}: " + ", ".join(f"{years.loc[y, c]:.0f} {name[p]}" for p, c in zip(P, cols)))
+    d8 = df[df.scenario == key]
+    avg_out = {p: (d8[f"produced_{p}"] * d8.households).sum()
+               / d8.households[d8[f"produced_{p}"] > 0].sum() for p in P}
+    print("  average output per producer: " + ", ".join(f"{avg_out[p]:.0f} {name[p]}" for p in P))
+
+    gold_summary(df, years, cfg)
+
+    print(f"\nUTILITY PER HOUSEHOLD across {n} years (by what they make)")
+    s = df.groupby(["scenario", "group"], observed=True).utility_per_household.agg(
+        worst_year="min", best_year="max")
+    s.insert(0, "average", group_average(df))
     print(s.rename(index=SCENARIOS, level=0).round(2).to_string())
 
     avg = economy_average(df)
     print("\nWHOLE ECONOMY, average utility per household per year")
     for k, label in SCENARIOS.items():
-        print(f"  {label:32s} {avg[k]:6.2f}   vs split {avg[k] / avg['split_no_trade'] - 1:+7.1%}")
+        print(f"  {label:36s} {avg[k]:6.2f}   vs 2 {avg[k] / avg['split_no_trade'] - 1:+7.1%}"
+              f"   vs 6 {avg[k] / avg['bonus_split'] - 1:+7.1%}")
     print("\n  Storage on its own:")
     for key, without in STORAGE_PAIRS:
         print(f"    {SCENARIOS[key]:24s} vs {SCENARIOS[without]:24s} {avg[key] / avg[without] - 1:+.2%}")
 
 
+def gold_summary(df, years, cfg):
+    name = cfg["products"]
+    d = df[df.scenario == "gold"]
+    n = d.year.nunique()
+    print(f"\nSCENARIO 9: GOLD ({cfg['gold']['start']} each to start, "
+          f"spend {cfg['gold']['spend_share']:.0%} of income + gold each year, "
+          f"household luck ±{cfg['gold']['household_luck']:.0%})")
+    print("  prices in gold, average (lowest-highest): " + ", ".join(
+        f"{name[p]} {years[f'gold_price_{p}'].mean():.2f} "
+        f"({years[f'gold_price_{p}'].min():.2f}-{years[f'gold_price_{p}'].max():.2f})" for p in P))
+    num = P[NUMERAIRE]
+    print(f"  same prices in {name[num]}: " + ", ".join(
+        f"{name[p]} {(years[f'gold_price_{p}'] / years[f'gold_price_{num}']).mean():.2f}"
+        for p in P if p != num) + "   (compare scenario 3 above)")
+    by = d.groupby(["year", "group"], observed=True)[["income_gold", "gold"]].mean().unstack()
+    print("  average per household, by what they make:")
+    for y in sorted({1, 2, 5, 10, 25, 50, n} & set(by.index)):
+        print(f"    year {y:3d}  income " + "  ".join(f"{g} {by.loc[y, ('income_gold', g)]:6.1f}"
+                                            for g in cfg["groups"])
+              + "   | gold held " + "  ".join(f"{g} {by.loc[y, ('gold', g)]:6.1f}" for g in cfg["groups"]))
+    last = d[d.year == n].gold
+    print(f"  gold held after year {n}: poorest {last.min():.0f}, median {last.median():.0f}, "
+          f"richest {last.max():.0f}; richest 10% hold {last.nlargest(len(last) // 10).sum() / last.sum():.0%} of all gold")
+    print(f"  inequality (Gini, 0 = equal): gold year 1 {years.gini_gold.iloc[0]:.3f} -> year {n} "
+          f"{years.gini_gold.iloc[-1]:.3f}; income averages {years.gini_income.mean():.3f}")
+
+
 # Reference categorical palette slots, text and grid inks
 PRODUCT_COLOR = {"a": "#257de0", "b": "#f2a600", "c": "#ec4647"}  # blue, yellow, red
-SCEN_COLOR = {
-    "steady_split": "#999999",          # neutral: benchmark
-    "specialise_no_trade": "#f47230",   # orange
-    "split_no_trade": "#00b894",        # aqua
-    "specialise_and_trade": "#6a4ce2",  # violet
-    "trade_and_store": "#ee7fac",       # magenta
-    "split_and_store": "#008a17",       # green
+# Scenarios 6a/6b reuse the hue of their counterpart (2 split, 3 trade) dashed.
+SCEN_STYLE = {
+    "steady_split":         ("#999999", (0, (4, 2))),
+    "specialise_no_trade":  ("#f47230", "-"),
+    "split_no_trade":       ("#00b894", "-"),
+    "specialise_and_trade": ("#6a4ce2", "-"),
+    "trade_and_store":      ("#ee7fac", "-"),
+    "split_and_store":      ("#008a17", "-"),
+    "bonus_split":          ("#00b894", (0, (3, 2))),
+    "bonus_trade":          ("#6a4ce2", (0, (3, 2))),
+    "choose_product":       ("#191919", "-"),
+    "gold":                 ("#6a4ce2", (0, (1, 1))),
 }
 INK, INK2, GRID = "#191919", "#666666", "#e5e5e5"
 
@@ -378,6 +586,20 @@ def legend_above(ax, **kw):
     ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1, 1), fontsize=9, **kw)
 
 
+def wellbeing(ax, df, cfg, keys):
+    econ = (df.assign(t=df.utility_per_household * df.households)
+              .groupby(["year", "scenario"], observed=True).t.sum()
+            / df.groupby(["year", "scenario"], observed=True).households.sum()).unstack()
+    for key in keys:
+        color, dash = SCEN_STYLE[key]
+        ax.plot(econ.index, econ[key], color=color, linewidth=1.8, linestyle=dash,
+                label=SCENARIOS[key])
+    ax.set_ylabel("Utility per household")
+    ax.set_ylim(bottom=0)
+    ax.set_title("Average wellbeing", loc="left", fontweight="bold")
+    ax.set_xlabel("Year")
+
+
 def chart(df, years, sweep, cfg):
     name = cfg["products"]
     num = name[P[NUMERAIRE]]
@@ -386,17 +608,21 @@ def chart(df, years, sweep, cfg):
     plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": INK2})
 
     # 1. Average utility per household by scenario, one bar per group
-    avg = df.groupby(["scenario", "group"], observed=True).utility_per_household.mean()
-    fig, ax = plt.subplots(figsize=(11, 5))
+    avg = group_average(df)
+    fig, ax = plt.subplots(figsize=(15, 5.2))
     style(ax)
     width, gap = 0.26, 0.02
     for i, g in enumerate(groups):
         vals = [avg[(s, g)] for s in SCENARIOS]
         xs = [x + (i - (len(groups) - 1) / 2) * (width + gap) for x in range(len(SCENARIOS))]
-        bars = ax.bar(xs, vals, width, color=gcolor[g], label=g)
-        ax.bar_label(bars, fmt="%.1f", color=INK2, fontsize=8, padding=3)
+        bars = ax.bar(xs, vals, width, color=gcolor[g], label=f"{g} (or makers of {name[cfg['groups'][g]['specialises_in']]})")
+        ax.bar_label(bars, fmt="%.1f", color=INK2, fontsize=7.5, padding=3)
+    ax.set_ylim(top=ax.get_ylim()[1] * 1.12)
+    for x, text in ((5.5, "same skills for everyone →"), (8.5, "gold money →")):
+        ax.axvline(x, color=GRID, linewidth=1)
+        ax.text(x + 0.1, ax.get_ylim()[1] * 0.97, text, color=INK2, fontsize=9, va="top")
     ax.set_xticks(range(len(SCENARIOS)), [l.replace(", ", ",\n").replace(" + ", " +\n")
-                                         for l in SCENARIOS.values()])
+                                         for l in SCENARIOS.values()], fontsize=8.5)
     ax.set_ylabel("Average utility per household")
     ax.set_title(f"Wellbeing per household, average over {df.year.nunique()} years",
                  loc="left", fontweight="bold")
@@ -405,7 +631,7 @@ def chart(df, years, sweep, cfg):
     fig.savefig(OUT / "utility_by_scenario.png", dpi=150)
     plt.close(fig)
 
-    # 2. Over time
+    # 2. Over time, scenarios 0-5
     fig, axes = plt.subplots(5, 1, figsize=(10, 15), sharex=True)
     h_ax, p_ax, s4_ax, s5_ax, u_ax = axes
     for ax in axes:
@@ -441,28 +667,51 @@ def chart(df, years, sweep, cfg):
         ax.set_title(f"Held in storage at year end: {SCENARIOS[key]}", loc="left", fontweight="bold")
         legend_above(ax, ncols=3)
 
-    econ = (df.assign(t=df.utility_per_household * df.households)
-              .groupby(["year", "scenario"], observed=True).t.sum()
-            / sum(g["households"] for g in cfg["groups"].values())).unstack()
-    for key, label in SCENARIOS.items():
-        dash = (0, (4, 2)) if key == "steady_split" else "-"
-        u_ax.plot(econ.index, econ[key], color=SCEN_COLOR[key], linewidth=1.8, linestyle=dash,
-                  label=label)
-    u_ax.set_ylabel("Utility per household")
-    u_ax.set_ylim(bottom=0)
-    u_ax.set_title("Average wellbeing", loc="left", fontweight="bold")
-    u_ax.set_xlabel("Year")
+    wellbeing(u_ax, df, cfg, list(SCENARIOS)[:6])
     legend_above(u_ax, ncols=3)
     fig.tight_layout()
     fig.savefig(OUT / "over_time.png", dpi=150)
     plt.close(fig)
 
-    # 3. How storage pays as spoilage changes
+    # 3. Scenarios 6 and 8: who makes what, prices, wellbeing
+    fig, (c_ax, p_ax, u_ax) = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+    for ax in (c_ax, p_ax, u_ax):
+        style(ax)
+    for p in P:
+        c_ax.plot(years.index, years[f"makers_{p}_choose_product"], color=PRODUCT_COLOR[p],
+                  linewidth=2, label=name[p])
+    c_ax.set_ylabel("Households")
+    c_ax.set_ylim(bottom=0)
+    c_ax.set_title("Scenario 8: how many households make each product", loc="left", fontweight="bold")
+    legend_above(c_ax, ncols=3)
+
+    for p in P:
+        if p == P[NUMERAIRE]:
+            continue
+        p_ax.plot(years.index, years[f"price_{p}_bonus_trade"], color=PRODUCT_COLOR[p],
+                  linewidth=2, linestyle=(0, (3, 2)), label=f"{name[p]}, 7 fixed mix")
+        p_ax.plot(years.index, years[f"price_{p}_choose_product"], color=PRODUCT_COLOR[p],
+                  linewidth=2, label=f"{name[p]}, 8 choose product")
+    p_ax.set_ylabel(f"Price in {num}")
+    p_ax.set_ylim(bottom=0)
+    p_ax.set_title(f"Prices: how much {num} one unit buys", loc="left", fontweight="bold")
+    legend_above(p_ax, ncols=2)
+
+    wellbeing(u_ax, df, cfg, ["split_no_trade", "specialise_and_trade", "bonus_split",
+                              "bonus_trade", "choose_product"])
+    legend_above(u_ax, ncols=3)
+    fig.tight_layout()
+    fig.savefig(OUT / "same_skills.png", dpi=150)
+    plt.close(fig)
+
+    gold_chart(df, years, cfg)
+
+    # 4. How storage pays as spoilage changes
     fig, ax = plt.subplots(figsize=(8, 4.2))
     style(ax)
     for key, without in STORAGE_PAIRS:
         sw = sweep[sweep.scenario == key]
-        ax.plot(sw.loss * 100, sw.gain_vs_no_storage * 100, color=SCEN_COLOR[key],
+        ax.plot(sw.loss * 100, sw.gain_vs_no_storage * 100, color=SCEN_STYLE[key][0],
                 linewidth=2, marker="o", markersize=6,
                 label=f"{SCENARIOS[key]} (vs {SCENARIOS[without].split('.')[0]})")
     vary = " & ".join(name[p] for p in sweep_products(cfg))
@@ -472,6 +721,58 @@ def chart(df, years, sweep, cfg):
     ax.legend(frameon=False, loc="upper right", fontsize=9)
     fig.tight_layout()
     fig.savefig(OUT / "storage_vs_loss.png", dpi=150)
+    plt.close(fig)
+
+
+def gold_chart(df, years, cfg):
+    name = cfg["products"]
+    d = df[df.scenario == "gold"]
+    gcolor = {g: PRODUCT_COLOR[cfg["groups"][g]["specialises_in"]] for g in cfg["groups"]}
+    fig, axes = plt.subplots(5, 1, figsize=(10, 16), sharex=True)
+    p_ax, i_ax, w_ax, g_ax, u_ax = axes
+    for ax in axes:
+        style(ax)
+
+    for p in P:
+        p_ax.plot(years.index, years[f"gold_price_{p}"], color=PRODUCT_COLOR[p], linewidth=2, label=name[p])
+    p_ax.set_ylabel("Gold per unit")
+    p_ax.set_ylim(bottom=0)
+    p_ax.set_title("Scenario 9: prices in gold", loc="left", fontweight="bold")
+    legend_above(p_ax, ncols=3)
+
+    inc = d.groupby(["year", "group"], observed=True).income_gold.mean().unstack()
+    for g in inc:
+        i_ax.plot(inc.index, inc[g], color=gcolor[g], linewidth=2, label=g)
+    i_ax.set_ylabel("Gold per year")
+    i_ax.set_ylim(bottom=0)
+    i_ax.set_title("Income: average gold earned per household", loc="left", fontweight="bold")
+    legend_above(i_ax, ncols=3)
+
+    for (g, hh), one in d.groupby(["group", "household"], observed=True):
+        w_ax.plot(one.year, one.gold, color=gcolor[g], linewidth=0.6, alpha=0.35)
+    avg = d.groupby(["year", "group"], observed=True).gold.mean().unstack()
+    for g in avg:
+        w_ax.plot(avg.index, avg[g], color=gcolor[g], linewidth=2.5, label=f"{g} (average)")
+    w_ax.axhline(cfg["gold"]["start"], color=INK2, linewidth=1, linestyle=":")
+    w_ax.set_ylabel("Gold held")
+    w_ax.set_ylim(bottom=0)
+    w_ax.set_title("Wealth: gold held per household", loc="left", fontweight="bold")
+    w_ax.text(0, -0.13, "Thin lines: each household. Thick: group average. Dotted: starting gold.",
+              transform=w_ax.transAxes, color=INK2, fontsize=8.5)
+    legend_above(w_ax, ncols=3)
+
+    g_ax.plot(years.index, years.gini_gold, color=INK, linewidth=2, label="gold held")
+    g_ax.plot(years.index, years.gini_income, color=INK2, linewidth=2, linestyle=(0, (3, 2)),
+              label="income")
+    g_ax.set_ylabel("Gini (0 = equal)")
+    g_ax.set_ylim(bottom=0)
+    g_ax.set_title("Inequality between households", loc="left", fontweight="bold")
+    legend_above(g_ax, ncols=2)
+
+    wellbeing(u_ax, df, cfg, ["specialise_and_trade", "gold"])
+    legend_above(u_ax, ncols=2)
+    fig.tight_layout()
+    fig.savefig(OUT / "gold.png", dpi=150)
     plt.close(fig)
 
 
@@ -494,7 +795,7 @@ def main():
     years.to_csv(OUT / "yearly.csv")
     sweep.to_csv(OUT / "storage_sweep.csv", index=False)
     chart(df, years, sweep, cfg)
-    print(f"\nWrote results.csv, yearly.csv, storage_sweep.csv and three charts to {OUT}/")
+    print(f"\nWrote results.csv, yearly.csv, storage_sweep.csv and five charts to {OUT}/")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,26 @@ harvest_variation:
   b: 0.3
   c: 0.3
 
+# ---- Scenarios 6 and 8: same skills for everyone, bonus for working full-time ----
+# part_time_rate: output per year of full working time when you split your time
+#                (a third of your time on fish = 120 / 3 = 40)
+# full_time:     output per year if you make ONLY this product
+full_time_bonus:
+  a: { part_time_rate: 120, full_time: 120 }   # fish: no advantage to specialising
+  b: { part_time_rate: 120, full_time: 144 }   # bread: +20% if you only make bread
+  c: { part_time_rate: 90,  full_time: 120 }   # wine: 30 at a third of your time, 120 full-time
+
+# Scenario 8: households choose what to make, with crowding.
+# crowding: each extra person making a product makes this much less than the
+#           one before (0.02 = 2%). Producers of a product share its output equally.
+# switches_per_year: how many households can switch product each year. They
+#           move to whatever would have paid them best at this year's prices.
+# start: how many households make each product in year 1.
+choose_product:
+  crowding: 0.02
+  switches_per_year: 3
+  start: { a: 33, b: 33, c: 34 }
+
 # ---- Storage (scenarios 4 and 5) ----
 # loss: share that spoils each year in storage.
 # max_years: how long it keeps. 0 = can't be stored, 5 = must be used within
@@ -63,3 +83,18 @@ storage:
   a: { loss: 0.0, max_years: 0 }       # fish can't be stored
   b: { loss: 0.05, max_years: 5 }      # bread keeps 5 years, 5% lost per year
   c: { loss: 0.0, max_years: null }    # wine keeps forever, no loss
+
+# ---- Scenario 9: gold money instead of barter ----
+# Based on scenario 3 (groups, specialise + trade, no storage). Households sell
+# what they make for gold and buy what they want with gold.
+# start: gold each household starts with. The total never changes (no inflation
+#        of the gold supply; prices of goods in gold can still move).
+# spend_share: each year a household spends this share of (income + gold held)
+#        and keeps the rest as gold. 0.5 means savings settle at about one
+#        year's income. A household always spends enough to eat if it can.
+# household_luck: each household's own luck on top of its product's luck, drawn
+#        between (1 - x) and (1 + x) every year. 0 = everyone in a group is identical.
+gold:
+  start: 100
+  spend_share: 0.5
+  household_luck: 0.1
